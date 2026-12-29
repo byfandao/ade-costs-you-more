@@ -1,0 +1,114 @@
+{
+  "官方终端，键盘打字": {
+    "entrypoint": "cli",
+    "origin": "human",
+    "cch": "2c2ff",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, cli)",
+    "identity": "You are Claude Code, Anthropic's official CLI for Claude.",
+    "telemetry": {
+      "entrypoint": "cli",
+      "is_interactive": true,
+      "agent_sdk_version": null
+    },
+    "echo": "cli"
+  },
+  "官方终端，程序模拟粘贴再回车": {
+    "entrypoint": "cli",
+    "origin": "human",
+    "cch": "e8450",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, cli)",
+    "identity": "You are Claude Code, Anthropic's official CLI for Claude.",
+    "telemetry": {
+      "entrypoint": "cli",
+      "is_interactive": true,
+      "agent_sdk_version": null
+    },
+    "echo": "cli"
+  },
+  "官方终端，经官方插件接口提交": {
+    "entrypoint": "cli",
+    "origin": "system",
+    "cch": "fdb41",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, cli)",
+    "identity": "You are Claude Code, Anthropic's official CLI for Claude.",
+    "telemetry": {
+      "entrypoint": "cli",
+      "is_interactive": true,
+      "agent_sdk_version": null
+    },
+    "echo": "cli"
+  },
+  "T3 Code 的写法": {
+    "entrypoint": "t3-code",
+    "origin": "sdk",
+    "cch": "62d7a",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, t3-code, agent-sdk/0.3.358)",
+    "identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "telemetry": {
+      "entrypoint": "t3-code",
+      "is_interactive": false,
+      "agent_sdk_version": "0.3.358"
+    },
+    "echo": "t3-code"
+  },
+  "Orca 聊天页的写法": {
+    "entrypoint": "orca",
+    "origin": "sdk",
+    "cch": "1d12d",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, orca, agent-sdk/0.3.358)",
+    "identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "telemetry": {
+      "entrypoint": "orca",
+      "is_interactive": false,
+      "agent_sdk_version": "0.3.358"
+    },
+    "echo": "orca"
+  },
+  "Nimbalyst 的 Claude Agent 模式（自己填 cli，被改回）": {
+    "entrypoint": "sdk-cli",
+    "origin": "sdk",
+    "cch": "b8510",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, sdk-cli, agent-sdk/0.3.358)",
+    "identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "telemetry": {
+      "entrypoint": "sdk-cli",
+      "is_interactive": false,
+      "agent_sdk_version": "0.3.358"
+    },
+    "echo": "sdk-cli"
+  },
+  "Paseo 的默认设置": {
+    "entrypoint": "sdk-ts",
+    "origin": "sdk",
+    "cch": "b5cf7",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, sdk-ts, agent-sdk/0.3.358)",
+    "identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "telemetry": {
+      "entrypoint": "sdk-ts",
+      "is_interactive": false,
+      "agent_sdk_version": "0.3.358"
+    },
+    "echo": "sdk-ts"
+  },
+  "Alma 的 ACP 模式": {
+    "entrypoint": "sdk-ts",
+    "origin": "sdk",
+    "cch": "db4c2",
+    "version": "2.1.357.468",
+    "ua": "claude-cli/2.1.357 (external, sdk-ts, agent-sdk/0.3.358)",
+    "identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "telemetry": {
+      "entrypoint": "sdk-ts",
+      "is_interactive": false,
+      "agent_sdk_version": "0.3.358"
+    },
+    "echo": "sdk-ts"
+  }
+}

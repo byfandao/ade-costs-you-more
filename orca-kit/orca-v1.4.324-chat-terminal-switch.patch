@@ -1,0 +1,629 @@
+diff --git a/src/main/ipc/native-chat.ts b/src/main/ipc/native-chat.ts
+index 4f4cb56aa8..2650c20b51 100644
+--- a/src/main/ipc/native-chat.ts
++++ b/src/main/ipc/native-chat.ts
+@@ -16,6 +16,7 @@ import { abortWhenRendererGone } from './renderer-requests/renderer-lifetime-abo
+ import { getStructuredAgentSessionHost } from '../native-chat/agent-session-wire/host/structured-agent-session-registry'
+ import { openNativeChatTranscript } from '../native-chat/transcript-discovery/native-chat-open-wake'
+ import type { IpcHandleRegistrar } from './lazy-ipc-group'
++import { readClaudeTerminalChoiceOpen } from '../native-chat/claude-terminal-choice'
+ import { resolveSessionFilePath } from '../native-chat/session-file-resolver'
+ import type { GrokTranscriptLookup } from '../../shared/native-chat/grok-transcript-lookup'
+ import { HOST_COPY } from '../../shared/host-copy/host-copy'
+@@ -282,6 +283,13 @@ export function registerNativeChatHandleChannels(ipc: IpcHandleRegistrar): void
+   ipc.handle('nativeChat:resolveGrokTranscriptPath', (_event, lookup: GrokTranscriptLookup) =>
+     resolveSessionFilePath('grok', lookup.sessionId, { cwd: lookup.cwd, hostOnly: true })
+   )
++  ipc.handle(
++    'nativeChat:claudeTerminalChoiceOpen',
++    (_event, sessionId: unknown, transcriptPath: unknown) =>
++      typeof sessionId === 'string' && typeof transcriptPath === 'string'
++        ? readClaudeTerminalChoiceOpen(sessionId, transcriptPath)
++        : null
++  )
+   // Failure output is local-only because paired hosts do not transmit agent output.
+   ipc.handle('nativeChat:conversationNameFailureOutput', (_event, sessionId: unknown) => {
+     const naming = getStructuredAgentSessionHost()?.deps.conversationNaming
+diff --git a/src/main/native-chat/claude-terminal-choice.test.ts b/src/main/native-chat/claude-terminal-choice.test.ts
+new file mode 100644
+index 0000000000..eefcfb4466
+--- /dev/null
++++ b/src/main/native-chat/claude-terminal-choice.test.ts
+@@ -0,0 +1,37 @@
++import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { tmpdir } from 'node:os'
++import path from 'node:path'
++import { afterEach, beforeEach, expect, it } from 'vitest'
++import { readClaudeTerminalChoiceOpen } from './claude-terminal-choice'
++
++let home = ''
++const transcript = (id: string): string => path.join(home, 'projects', '-repo', `${id}.jsonl`)
++const register = (pid: string, body: object | string): Promise<void> =>
++  writeFile(
++    path.join(home, 'sessions', `${pid}.json`),
++    typeof body === 'string' ? body : JSON.stringify(body)
++  )
++
++beforeEach(async () => {
++  home = await mkdtemp(path.join(tmpdir(), 'claude-choice-'))
++  await mkdir(path.join(home, 'sessions'))
++})
++afterEach(() => rm(home, { recursive: true, force: true }))
++
++it('reads the status of this session, not of another Claude in the same config directory', async () => {
++  await register('11', { sessionId: 'mine', status: 'waiting', updatedAt: 1 })
++  await register('12', { sessionId: 'other', status: 'idle', updatedAt: 9 })
++  expect(await readClaudeTerminalChoiceOpen('mine', transcript('mine'))).toBe(true)
++  expect(await readClaudeTerminalChoiceOpen('other', transcript('other'))).toBe(false)
++})
++
++it('takes the newest registration when a crashed process left one for the same session', async () => {
++  await register('11', { sessionId: 'mine', status: 'waiting', updatedAt: 1 })
++  await register('12', { sessionId: 'mine', status: 'busy', updatedAt: 2 })
++  expect(await readClaudeTerminalChoiceOpen('mine', transcript('mine'))).toBe(false)
++})
++
++it('reports unknown for a missing or half-written registration', async () => {
++  await register('11', '{"sessionId":"mine","sta')
++  expect(await readClaudeTerminalChoiceOpen('mine', transcript('mine'))).toBeNull()
++})
+diff --git a/src/main/native-chat/claude-terminal-choice.ts b/src/main/native-chat/claude-terminal-choice.ts
+new file mode 100644
+index 0000000000..87b73585f9
+--- /dev/null
++++ b/src/main/native-chat/claude-terminal-choice.ts
+@@ -0,0 +1,56 @@
++import { readdir, readFile } from 'node:fs/promises'
++import path from 'node:path'
++import { isWslUncPath } from '../../shared/file-access/wsl-paths'
++
++const REGISTRATION_FILE = /^\d+\.json$/
++
++type ClaudeRegistration = { status: string; updatedAt: number }
++
++function parseRegistration(text: string, sessionId: string): ClaudeRegistration | null {
++  let parsed: unknown
++  try {
++    parsed = JSON.parse(text)
++  } catch {
++    // Claude may be mid-write; the next read sees the whole file.
++    return null
++  }
++  if (typeof parsed !== 'object' || parsed === null) {
++    return null
++  }
++  const { sessionId: id, status, updatedAt } = parsed as Record<string, unknown>
++  return id === sessionId && typeof status === 'string'
++    ? { status, updatedAt: typeof updatedAt === 'number' ? updatedAt : 0 }
++    : null
++}
++
++/** Claude's own `sessions/<pid>.json` says `waiting` while any choice is open, `/model` included, which no hook
++ *  reports. Null when this session has no readable registration. */
++export async function readClaudeTerminalChoiceOpen(
++  sessionId: string,
++  transcriptPath: string
++): Promise<boolean | null> {
++  const projectsDir = path.dirname(path.dirname(transcriptPath))
++  // Reading through the WSL share could start a stopped distro.
++  if (path.basename(projectsDir) !== 'projects' || isWslUncPath(transcriptPath)) {
++    return null
++  }
++  const sessionsDir = path.join(path.dirname(projectsDir), 'sessions')
++  const names = await readdir(sessionsDir).catch(() => [])
++  const registrations = await Promise.all(
++    names
++      .filter((name) => REGISTRATION_FILE.test(name))
++      .map(async (name) =>
++        parseRegistration(
++          await readFile(path.join(sessionsDir, name), 'utf8').catch(() => ''),
++          sessionId
++        )
++      )
++  )
++  let latest: ClaudeRegistration | null = null
++  for (const registration of registrations) {
++    if (registration && (!latest || registration.updatedAt > latest.updatedAt)) {
++      latest = registration
++    }
++  }
++  return latest ? latest.status === 'waiting' : null
++}
+diff --git a/src/preload/api/native-chat/native-chat-api.ts b/src/preload/api/native-chat/native-chat-api.ts
+index 8e23af45f4..1c1cf19ef1 100644
+--- a/src/preload/api/native-chat/native-chat-api.ts
++++ b/src/preload/api/native-chat/native-chat-api.ts
+@@ -95,6 +95,11 @@ export type NativeChatApi = {
+   ) => () => void
+   /** Desktop only: this machine's Grok chat transcript for a session; null when none is found. */
+   resolveGrokTranscriptPath?: (lookup: GrokTranscriptLookup) => Promise<string | null>
++  /** Desktop only: whether Claude's own terminal has a choice open; null when this session is not registered here. */
++  isClaudeTerminalChoiceOpen?: (
++    sessionId: string,
++    transcriptPath: string
++  ) => Promise<boolean | null>
+   /** A local structured chat's last failed naming output; null when none or not local. */
+   getConversationNameFailureOutput: (sessionId: string) => Promise<string | null>
+ }
+diff --git a/src/preload/api/native-chat/native-chat-bridge.ts b/src/preload/api/native-chat/native-chat-bridge.ts
+index 32a56b1eb6..0e3e78e954 100644
+--- a/src/preload/api/native-chat/native-chat-bridge.ts
++++ b/src/preload/api/native-chat/native-chat-bridge.ts
+@@ -82,6 +82,11 @@ export const nativeChatApi = {
+     height: number
+   }): Promise<{ png: Uint8Array; width: number; height: number }> =>
+     ipcRenderer.invoke('nativeChat:captureFrame', rect),
++  isClaudeTerminalChoiceOpen: (
++    sessionId: string,
++    transcriptPath: string
++  ): Promise<boolean | null> =>
++    ipcRenderer.invoke('nativeChat:claudeTerminalChoiceOpen', sessionId, transcriptPath),
+   getConversationNameFailureOutput: (sessionId: string): Promise<string | null> =>
+     ipcRenderer.invoke('nativeChat:conversationNameFailureOutput', sessionId)
+ } satisfies PreloadApi['nativeChat']
+diff --git a/src/renderer/src/components/native-chat/NativeChatResolvedView.tsx b/src/renderer/src/components/native-chat/NativeChatResolvedView.tsx
+index 748db41cc5..dcb5091064 100644
+--- a/src/renderer/src/components/native-chat/NativeChatResolvedView.tsx
++++ b/src/renderer/src/components/native-chat/NativeChatResolvedView.tsx
+@@ -17,10 +17,12 @@ import {
+ import { useNativeChatLaunchPromptDeliveryNotice } from './session/terminal/delivery/use-native-chat-launch-prompt-delivery-notice'
+ import { NativeChatComposer } from './composer/NativeChatComposer'
+ import { NativeChatComposerTrayStack } from './composer/tray/NativeChatComposerTrayStack'
++import { useClaudeTerminalChoiceOpen } from './session/status/use-claude-terminal-choice-open'
+ import { useNativeChatCanSend } from './host-access/use-native-chat-can-send'
+ import { NativeChatInteractiveCard } from './prompts/NativeChatInteractiveCard'
+ import type { NativeChatComposerHandle } from '@/store/native-chat/mounted-composers/native-chat-composer-handle'
+ import { approvalHoldsComposer } from '../../../../shared/native-chat/input/native-chat-interactive-prompt'
++import { nativeChatTerminalPromptHoldsSend } from '../../../../shared/native-chat/input/native-chat-terminal-prompt-hold'
+ import { nativeChatAskRequiresTerminal } from '../../../../shared/native-chat/native-chat-agent-support'
+ import { useNativeChatTerminalPromptCard } from './prompts/use-native-chat-interactive-prompt-card'
+ import { NativeChatPromptStrip } from './prompts/NativeChatPromptCollapse'
+@@ -261,6 +263,16 @@ export function NativeChatResolvedView({
+     interrupted: workingInterrupted,
+     hasPromptCard: promptCard !== null
+   })
++  const terminalPromptOpen = nativeChatTerminalPromptHoldsSend({
++    agent,
++    choiceOpen: useClaudeTerminalChoiceOpen({
++      enabled: agent === 'claude' && isVisible && !runtimeEnvironmentId,
++      sessionId,
++      transcriptPath: transcriptPath ?? null
++    }),
++    collapsedCard,
++    awaitingInput
++  })
+   const turnTiming = useNativeChatTerminalTurnTiming(paneKey, session.messages, turnActive)
+   useRecheckNativeChatFileLinksWhenTurnEnds(turnActive)
+ 
+@@ -373,6 +385,7 @@ export function NativeChatResolvedView({
+               targetPtyId={targetPtyId}
+               agent={agent}
+               canSend={canSend}
++              terminalPromptOpen={terminalPromptOpen}
+               isWorking={isWorking}
+               onStop={stopAgent}
+               onOptimisticSend={onOptimisticSend}
+diff --git a/src/renderer/src/components/native-chat/composer/NativeChatComposerPane.tsx b/src/renderer/src/components/native-chat/composer/NativeChatComposerPane.tsx
+index 3dc7b8105b..5e64fff20a 100644
+--- a/src/renderer/src/components/native-chat/composer/NativeChatComposerPane.tsx
++++ b/src/renderer/src/components/native-chat/composer/NativeChatComposerPane.tsx
+@@ -28,6 +28,8 @@ import { useNativeChatStructuredComposerSend } from './submit/use-native-chat-st
+ import { useImeEnterGestureOwnership } from '@/lib/text-input/ime/ime-composition-keyboard-event'
+ import { useNativeChatComposerAppMenuSelection } from './focus/use-native-chat-composer-app-menu-selection'
+ import { useNativeChatComposerSubmit } from './submit/use-native-chat-composer-submit'
++import { formatAgentTypeLabel } from '../../../../../shared/agent-status/presentation/agent-type-label'
++import { sayNativeChatApprovalTranslated } from '../prompts/native-chat-interactive-prompt'
+ import { useNativeChatComposerCommandPicker } from './pickers/use-native-chat-composer-command-picker'
+ import { useUploadNotices as useUp } from '../attachments/uploads/native-chat-upload-refusal-copy'
+ import type * as C from './native-chat-composer-types'
+@@ -45,6 +47,7 @@ export const NativeChatComposerPane = forwardRef<ComposerHandle, C.NativeChatCom
+       targetPtyId,
+       agent,
+       canSend = true,
++      terminalPromptOpen = false,
+       unavailableHint,
+       isWorking = false,
+       isStopping = false,
+@@ -208,11 +211,23 @@ export const NativeChatComposerPane = forwardRef<ComposerHandle, C.NativeChatCom
+       setNotice
+     })
+ 
++    const resolveSendTarget = useCallback(() => {
++      if (terminalPromptOpen) {
++        setNotice(
++          sayNativeChatApprovalTranslated('startupMenuTitle', {
++            value0: formatAgentTypeLabel(agent)
++          })
++        )
++        return null
++      }
++      return resolveTarget()
++    }, [agent, resolveTarget, setNotice, terminalPromptOpen])
++
+     // What option commands and PTY sends share to reach, and read, the agent's input line.
+     const ptyCommandTarget = {
+       agent,
+       disabled,
+-      resolveTarget,
++      resolveTarget: resolveSendTarget,
+       onSlashCommand,
+       onSubmitted,
+       readTerminalDraft: launchSeed?.readTerminalDraft
+@@ -314,7 +329,7 @@ export const NativeChatComposerPane = forwardRef<ComposerHandle, C.NativeChatCom
+       })
+ 
+     const interrupt = useNativeChatComposerInterrupt({
+-      inert: inputOwnedByCard,
++      inert: inputOwnedByCard || terminalPromptOpen,
+       cancelPendingSends,
+       isWorking,
+       onStop,
+diff --git a/src/renderer/src/components/native-chat/composer/native-chat-composer-types.ts b/src/renderer/src/components/native-chat/composer/native-chat-composer-types.ts
+index 1c72e35786..9e74de63f7 100644
+--- a/src/renderer/src/components/native-chat/composer/native-chat-composer-types.ts
++++ b/src/renderer/src/components/native-chat/composer/native-chat-composer-types.ts
+@@ -70,6 +70,8 @@ export type NativeChatComposerProps = {
+   agent: AgentType
+   /** Guard desktop sends while a mobile client owns the terminal input lease. */
+   canSend?: boolean
++  /** The agent's terminal has a choice open: nothing typed here may reach it. */
++  terminalPromptOpen?: boolean
+   /** Disable unavailable input and show this reason as its placeholder. */
+   unavailableHint?: string | undefined
+   /** True while the hosted TUI reports an in-flight turn; swaps Send to Stop. */
+diff --git a/src/renderer/src/components/native-chat/session/status/use-claude-terminal-choice-open.ts b/src/renderer/src/components/native-chat/session/status/use-claude-terminal-choice-open.ts
+new file mode 100644
+index 0000000000..4562dbf6ba
+--- /dev/null
++++ b/src/renderer/src/components/native-chat/session/status/use-claude-terminal-choice-open.ts
+@@ -0,0 +1,41 @@
++import { useEffect, useState } from 'react'
++import { installWindowVisibilityInterval } from '@/lib/window-activity/window-visibility-interval'
++
++const POLL_MS = 500
++
++/** Claude's own word on whether its terminal has a choice open; null where only hooks can tell. */
++export function useClaudeTerminalChoiceOpen(args: {
++  enabled: boolean
++  sessionId: string | null
++  transcriptPath: string | null
++}): boolean | null {
++  const { enabled, sessionId, transcriptPath } = args
++  const [reading, setReading] = useState<{ sessionId: string; open: boolean | null } | null>(null)
++  useEffect(() => {
++    const read = window.api.nativeChat.isClaudeTerminalChoiceOpen
++    if (!enabled || !sessionId || !transcriptPath || !read) {
++      return
++    }
++    let disposed = false
++    const settle = (open: boolean | null): void => {
++      if (!disposed) {
++        setReading((previous) =>
++          previous?.sessionId === sessionId && previous.open === open
++            ? previous
++            : { sessionId, open }
++        )
++      }
++    }
++    const stop = installWindowVisibilityInterval({
++      run: () => {
++        void read(sessionId, transcriptPath).then(settle, () => settle(null))
++      },
++      intervalMs: POLL_MS
++    })
++    return () => {
++      disposed = true
++      stop()
++    }
++  }, [enabled, sessionId, transcriptPath])
++  return enabled && reading?.sessionId === sessionId ? reading.open : null
++}
+diff --git a/src/renderer/src/components/terminal-pane/chat/use-terminal-pane-chat-projection.ts b/src/renderer/src/components/terminal-pane/chat/use-terminal-pane-chat-projection.ts
+index 4d6ff13b6c..e25e8776c6 100644
+--- a/src/renderer/src/components/terminal-pane/chat/use-terminal-pane-chat-projection.ts
++++ b/src/renderer/src/components/terminal-pane/chat/use-terminal-pane-chat-projection.ts
+@@ -134,6 +134,7 @@ export function useTerminalPaneChatProjection({
+   // The menu switcher gates on the leaf it opened over, so mixed splits show it only where chat can render.
+   const contextMenuCanToggleChat = canToggleChatForLeaf(contextMenuLeafId)
+   const activeLeafId = activePane?.leafId ?? null
++  const activePaneCanToggleChat = canToggleChatForLeaf(activeLeafId)
+   // One subscription for both reads keeps the pane inside its store listener budget.
+   const {
+     menuAgentSessionId,
+@@ -208,6 +209,7 @@ export function useTerminalPaneChatProjection({
+     activePaneCanContinueInNewSession,
+     contextMenuCanContinueInNewSession,
+     activePaneCanResumeInChat,
++    activePaneCanToggleChat,
+     contextMenuCanToggleChat,
+     contextMenuIsChatView,
+     handleContextMenuToggleNativeChat,
+diff --git a/src/renderer/src/components/terminal-pane/controller/TerminalPaneSurface.tsx b/src/renderer/src/components/terminal-pane/controller/TerminalPaneSurface.tsx
+index f24d48791c..1855ab62ac 100644
+--- a/src/renderer/src/components/terminal-pane/controller/TerminalPaneSurface.tsx
++++ b/src/renderer/src/components/terminal-pane/controller/TerminalPaneSurface.tsx
+@@ -94,6 +94,7 @@ export function TerminalPaneSurface({ groups }: { groups: TerminalPaneGroups }):
+   const {
+     activePaneCanContinueInNewSession,
+     activePaneCanResumeInChat,
++    activePaneCanToggleChat,
+     activePaneIsChatLeaf,
+     chatPane,
+     contextMenuCanContinueInNewSession,
+@@ -353,7 +354,8 @@ export function TerminalPaneSurface({ groups }: { groups: TerminalPaneGroups }):
+           managerRef={managerRef}
+           paneTransportsRef={paneTransportsRef}
+           canShowTerminal={activePaneIsChatLeaf}
+-          onShowTerminal={handleToggleNativeChat}
++          canToggleChat={activePaneCanToggleChat}
++          onToggleChat={handleToggleNativeChat}
+           canResumeInNewNativeChat={activePaneCanResumeInChat}
+           canContinueAgentSessionInNewSession={activePaneCanContinueInNewSession}
+           onContinueAgentSessionInNewSession={(pane) =>
+diff --git a/src/renderer/src/components/terminal-pane/controller/use-terminal-pane-projection.ts b/src/renderer/src/components/terminal-pane/controller/use-terminal-pane-projection.ts
+index 0482c72bf3..393a79bb1c 100644
+--- a/src/renderer/src/components/terminal-pane/controller/use-terminal-pane-projection.ts
++++ b/src/renderer/src/components/terminal-pane/controller/use-terminal-pane-projection.ts
+@@ -80,6 +80,7 @@ export function useTerminalPaneProjection({
+     activePaneCanContinueInNewSession,
+     contextMenuCanContinueInNewSession,
+     activePaneCanResumeInChat,
++    activePaneCanToggleChat,
+     contextMenuCanToggleChat,
+     contextMenuIsChatView,
+     handleContextMenuToggleNativeChat,
+@@ -125,6 +126,7 @@ export function useTerminalPaneProjection({
+       activePaneCanContinueInNewSession,
+       contextMenuCanContinueInNewSession,
+       activePaneCanResumeInChat,
++      activePaneCanToggleChat,
+       contextMenuCanToggleChat,
+       contextMenuIsChatView,
+       handleContextMenuToggleNativeChat,
+diff --git a/src/renderer/src/components/terminal-pane/titles/PaneChatTerminalSwitch.tsx b/src/renderer/src/components/terminal-pane/titles/PaneChatTerminalSwitch.tsx
+new file mode 100644
+index 0000000000..ba7a1f2037
+--- /dev/null
++++ b/src/renderer/src/components/terminal-pane/titles/PaneChatTerminalSwitch.tsx
+@@ -0,0 +1,61 @@
++import { MessageSquare, SquareTerminal } from 'lucide-react'
++import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
++import { useTranslate } from '@/i18n/use-translate'
++import { cn } from '@/lib/class-names'
++
++/** Two views of one running agent: switching changes which is on top and never restarts it. */
++export function PaneChatTerminalSwitch({
++  shows,
++  onToggle
++}: {
++  shows: 'chat' | 'terminal'
++  onToggle: () => void
++}): React.JSX.Element {
++  const t = useTranslate()
++  const surfaces = [
++    { id: 'chat', label: t('agentPicker.surfaceChat', 'Chat'), Icon: MessageSquare },
++    { id: 'terminal', label: t('agentPicker.surfaceTerminal', 'Terminal'), Icon: SquareTerminal }
++  ] as const
++  const title = t(
++    'keybindings.title.terminalToggleNativeChat',
++    'Switch between Chat UI and terminal'
++  )
++  return (
++    <Tooltip>
++      <TooltipTrigger asChild>
++        <div
++          role="group"
++          aria-label={title}
++          data-pane-surface-switch=""
++          className="mx-1 inline-flex h-5 shrink-0 items-center rounded-md bg-(--orca-pane-title-active-fg)/10 p-0.5"
++        >
++          {surfaces.map(({ id, label, Icon }) => (
++            <button
++              key={id}
++              type="button"
++              aria-pressed={id === shows}
++              className={cn(
++                'inline-flex h-4 cursor-pointer items-center gap-1 rounded-sm px-1.5 text-2xs leading-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
++                id === shows
++                  ? 'bg-(--orca-pane-title-bg) font-medium text-(--orca-pane-title-active-fg) shadow-xs'
++                  : 'text-(--orca-pane-title-active-fg)/65 hover:text-(--orca-pane-title-active-fg)'
++              )}
++              onClick={(event) => {
++                event.stopPropagation()
++                if (id !== shows) {
++                  onToggle()
++                }
++              }}
++            >
++              <Icon aria-hidden className="size-3" />
++              {label}
++            </button>
++          ))}
++        </div>
++      </TooltipTrigger>
++      <TooltipContent side="bottom" sideOffset={4}>
++        {title}
++      </TooltipContent>
++    </Tooltip>
++  )
++}
+diff --git a/src/renderer/src/components/terminal-pane/titles/TerminalPaneHeaderOverlay.tsx b/src/renderer/src/components/terminal-pane/titles/TerminalPaneHeaderOverlay.tsx
+index edc4c5d4ac..2cb01d8307 100644
+--- a/src/renderer/src/components/terminal-pane/titles/TerminalPaneHeaderOverlay.tsx
++++ b/src/renderer/src/components/terminal-pane/titles/TerminalPaneHeaderOverlay.tsx
+@@ -3,7 +3,7 @@ import { useAppStoreKey } from '@/store/use-app-store-keys'
+ import type { PaneTitleOverlayRect } from './pane-title-overlay-rects'
+ import { ImeInput } from '@/lib/text-input/ime/ime-text-field'
+ import type { CSSProperties, RefObject } from 'react'
+-import { MessageSquarePlus, SquareTerminal, X } from 'lucide-react'
++import { MessageSquarePlus, X } from 'lucide-react'
+ import { focusPanePreservingOverlays } from '@/lib/pane-manager/pane-focus/pane-overlay-focus'
+ import type { ManagedPane } from '@/lib/pane-manager/pane-manager-types'
+ import type { PaneManager } from '@/lib/pane-manager/pane-manager'
+@@ -20,6 +20,7 @@ import { TerminalPaneHeaderDropSurface } from '../input/file-drop/TerminalPaneHe
+ import { TerminalPaneResumeInChatButton } from '../chat/TerminalPaneResumeInChatButton'
+ import { makePaneKey } from '../../../../../shared/workspace-layout/stable-pane-id'
+ import { NativeChatSettingsButton } from '../../native-chat/appearance/NativeChatSettingsButton'
++import { PaneChatTerminalSwitch } from './PaneChatTerminalSwitch'
+ import { TerminalPaneSplitButton } from './TerminalPaneSplitButton'
+ import { PaneHeaderTitle } from './PaneHeaderTitle'
+ import { usePaneHeaderTabSources } from './use-pane-header-title'
+@@ -66,10 +67,12 @@ type TerminalPaneHeaderOverlayProps = {
+   hiddenStartupStyle: CSSProperties
+   managerRef: RefObject<PaneManager | null>
+   paneTransportsRef: RefObject<Map<number, PtyTransport>>
+-  /** True for native chat’s return-to-terminal control; entering chat uses the conversation action. */
++  /** True while the active pane shows its chat view. */
+   canShowTerminal?: boolean
+-  /** Flip the active pane from the native chat view back to the terminal. */
+-  onShowTerminal?: () => void
++  /** The active pane's agent can be shown both as chat and as its own terminal. */
++  canToggleChat?: boolean
++  /** Flip the active pane between its chat view and its terminal. */
++  onToggleChat?: () => void
+   /** Offers the tab menu's "Switch to Chat" for the active pane's own conversation. */
+   canResumeInNewNativeChat?: boolean
+   canContinueAgentSessionInNewSession?: boolean
+@@ -112,7 +115,8 @@ export default function TerminalPaneHeaderOverlay({
+   managerRef,
+   paneTransportsRef,
+   canShowTerminal,
+-  onShowTerminal,
++  canToggleChat,
++  onToggleChat,
+   canResumeInNewNativeChat,
+   canContinueAgentSessionInNewSession,
+   onContinueAgentSessionInNewSession,
+@@ -283,29 +287,11 @@ export default function TerminalPaneHeaderOverlay({
+                     </TooltipContent>
+                   </Tooltip>
+                 ) : null}
+-                {canShowTerminal && isActivePane ? (
+-                  <Tooltip>
+-                    <TooltipTrigger asChild>
+-                      <Button
+-                        type="button"
+-                        variant="pane-title"
+-                        size="icon-xs"
+-                        aria-label={t(
+-                          'components.native-chat.toggle.showTerminal',
+-                          'Show terminal'
+-                        )}
+-                        onClick={(event) => {
+-                          event.stopPropagation()
+-                          onShowTerminal?.()
+-                        }}
+-                      >
+-                        <SquareTerminal className="size-3" />
+-                      </Button>
+-                    </TooltipTrigger>
+-                    <TooltipContent side="bottom" sideOffset={4}>
+-                      {t('components.native-chat.toggle.showTerminal', 'Show terminal')}
+-                    </TooltipContent>
+-                  </Tooltip>
++                {canToggleChat && isActivePane ? (
++                  <PaneChatTerminalSwitch
++                    shows={canShowTerminal ? 'chat' : 'terminal'}
++                    onToggle={() => onToggleChat?.()}
++                  />
+                 ) : canResumeInNewNativeChat && isActivePane ? (
+                   <TerminalPaneResumeInChatButton
+                     tabId={tabId}
+diff --git a/src/shared/backend/backend-native-chat-ipc-channels.ts b/src/shared/backend/backend-native-chat-ipc-channels.ts
+index afa39bfaa2..8c2ebfcbc0 100644
+--- a/src/shared/backend/backend-native-chat-ipc-channels.ts
++++ b/src/shared/backend/backend-native-chat-ipc-channels.ts
+@@ -3,7 +3,8 @@
+ export const BACKEND_NATIVE_CHAT_IPC_INVOKE_CHANNELS = [
+   'nativeChat:readSession',
+   'nativeChat:resolveGrokTranscriptPath',
+-  'nativeChat:conversationNameFailureOutput'
++  'nativeChat:conversationNameFailureOutput',
++  'nativeChat:claudeTerminalChoiceOpen'
+ ] as const
+ 
+ export const BACKEND_NATIVE_CHAT_IPC_NOTIFY_CHANNELS = [
+diff --git a/src/shared/native-chat/input/native-chat-terminal-prompt-hold.test.ts b/src/shared/native-chat/input/native-chat-terminal-prompt-hold.test.ts
+new file mode 100644
+index 0000000000..a35d2bab44
+--- /dev/null
++++ b/src/shared/native-chat/input/native-chat-terminal-prompt-hold.test.ts
+@@ -0,0 +1,55 @@
++import { describe, expect, it } from 'vitest'
++import { resolveNativeChatTerminalTurn } from '../transcript/turns/native-chat-terminal-turn'
++import {
++  parseInteractivePrompt,
++  type InteractivePromptCard
++} from './native-chat-interactive-prompt'
++import { nativeChatTerminalPromptHoldsSend } from './native-chat-terminal-prompt-hold'
++
++const question = JSON.stringify({
++  questions: [{ question: 'Deploy now?', options: [{ label: 'Yes' }, { label: 'No' }] }]
++})
++
++function holds(args: {
++  waiting: boolean
++  card: InteractivePromptCard
++  collapsed: boolean
++  choiceOpen?: boolean
++}) {
++  const { awaitingInput } = resolveNativeChatTerminalTurn({
++    isConversation: true,
++    working: !args.waiting,
++    hookAwaitingInput: args.waiting,
++    interrupted: false,
++    hasPromptCard: args.card !== null
++  })
++  return nativeChatTerminalPromptHoldsSend({
++    agent: 'claude',
++    collapsedCard: args.collapsed ? args.card : null,
++    awaitingInput,
++    choiceOpen: args.choiceOpen ?? null
++  })
++}
++
++describe('nativeChatTerminalPromptHoldsSend', () => {
++  const card = parseInteractivePrompt(question, 'AskUserQuestion', 'claude')
++
++  it('holds a message while a folded choice is still open in the terminal', () => {
++    expect(card?.kind).toBe('question')
++    expect(holds({ waiting: true, card, collapsed: true })).toBe(true)
++  })
++
++  it('holds a message while the terminal waits on a choice the chat cannot draw', () => {
++    expect(holds({ waiting: true, card: null, collapsed: false })).toBe(true)
++  })
++
++  it('sends again once the choice was answered or the agent went back to work', () => {
++    expect(holds({ waiting: true, card, collapsed: false })).toBe(false)
++    expect(holds({ waiting: false, card: null, collapsed: false })).toBe(false)
++  })
++
++  it("follows Claude's own status over the hooks when it can be read", () => {
++    expect(holds({ waiting: false, card: null, collapsed: false, choiceOpen: true })).toBe(true)
++    expect(holds({ waiting: true, card, collapsed: true, choiceOpen: false })).toBe(false)
++  })
++})
+diff --git a/src/shared/native-chat/input/native-chat-terminal-prompt-hold.ts b/src/shared/native-chat/input/native-chat-terminal-prompt-hold.ts
+new file mode 100644
+index 0000000000..79602a1df7
+--- /dev/null
++++ b/src/shared/native-chat/input/native-chat-terminal-prompt-hold.ts
+@@ -0,0 +1,17 @@
++import type { NativeChatAwaitingInput } from '../transcript/turns/native-chat-terminal-turn'
++import type { InteractivePromptCard } from './native-chat-interactive-prompt'
++
++/** True while Claude's terminal has a choice open and the composer is reachable: a message's Return would pick an option. */
++export function nativeChatTerminalPromptHoldsSend(args: {
++  agent: string
++  /** Claude's own session status; null when unreadable, which leaves the hooks' view. */
++  choiceOpen: boolean | null
++  /** The prompt the reader folded away, which frees the composer without answering it. */
++  collapsedCard: InteractivePromptCard
++  awaitingInput: NativeChatAwaitingInput | null
++}): boolean {
++  if (args.agent !== 'claude') {
++    return false
++  }
++  return args.choiceOpen ?? (args.collapsedCard !== null || args.awaitingInput === 'unshown')
++}

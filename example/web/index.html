@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cc-bubble</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <strong id="project"></strong>
+  <span id="entry" class="badge" hidden></span>
+  <span id="version"></span>
+</header>
+<main><div id="list" aria-live="polite"></div></main>
+<footer>
+  <div id="status"></div>
+  <form id="composer">
+    <textarea id="input" rows="1" placeholder="说点什么" autofocus></textarea>
+    <button id="stop" type="button" aria-label="中断" hidden><i></i></button>
+    <button id="send" type="submit" aria-label="发送">↑</button>
+  </form>
+</footer>
+<script src="/markdown.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+{
+  "name": "cc-bubble",
+  "version": "0.3.0",
+  "description": "Claude Code 留在你的真终端里，旁边开一扇气泡窗。",
+  "bin": {
+    "cc-bubble": "bin/cc-bubble.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "web",
+    "plugin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "author": "饭导 (byfandao)",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
